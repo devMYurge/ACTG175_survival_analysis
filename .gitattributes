@@ -1,0 +1,6 @@
+# Strip notebook outputs on commit (requires `nbstripout --install` once per clone)
+*.ipynb filter=nbstripout
+*.ipynb diff=ipynb
+
+# Keep data byte-identical across Mac/Windows so the checksum holds
+*.csv -text

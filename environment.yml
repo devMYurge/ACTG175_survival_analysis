@@ -1,0 +1,25 @@
+name: actg175_survival
+channels:
+  - conda-forge
+  - nodefaults               # never mix in Anaconda's defaults channel
+dependencies:
+  - python=3.11
+  # core
+  - numpy=1.26.4
+  - pandas=2.2.3
+  - scipy=1.13.1
+  - scikit-learn=1.6.1        # scikit-survival 0.24 needs scikit-learn >=1.6.1,<1.7
+  - statsmodels=0.14.4
+  - joblib=1.4.2
+  # survival analysis
+  - lifelines=0.29.0          # KM, Nelson-Aalen, log-rank, Cox, PH checks
+  - scikit-survival=0.24.1    # time-dependent AUC, Brier, survival forests
+  # explainability and plots
+  - shap=0.46.0
+  - matplotlib=3.9.2
+  - seaborn=0.13.2
+  # notebooks and collaboration
+  - jupyterlab=4.2.5
+  - ipykernel=6.29.5
+  - nbstripout=0.7.1          # strips notebook outputs on commit
+  - pip

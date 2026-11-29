@@ -1,0 +1,36 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.so
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+# --- Experiment tracking / scratch ---
+wandb/
+mlruns/
+scratch/
+*.log
+
+# --- Large or regenerated artefacts (figures and the final model ARE committed) ---
+models/*_tmp*
+figures/*_tmp*
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+._*
+Thumbs.db
+
+# --- Secrets ---
+.env
+
+# --- Installers downloaded into the project folder ---
+Miniforge3-*.sh
