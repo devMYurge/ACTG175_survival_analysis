@@ -1,0 +1,15 @@
+{
+  "seed": 42,
+  "data_sha256": "efa9781d9c06a7a105085219986a66ed8df44761a82306529e099e387f8c7d33",
+  "manifest_sha256": "4797f69ed0dc9fe1ea447cbc9732faed2b32851d0643ecd829a24492ec603c82",
+  "counts": {
+    "train": 1267,
+    "test": 423,
+    "validation": 423
+  },
+  "events": {
+    "test": 103,
+    "train": 309,
+    "validation": 103
+  }
+}
