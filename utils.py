@@ -376,10 +376,11 @@ def split_summary(df: pd.DataFrame, split: pd.Series, horizons: list[int]) -> pd
 # --------------------------------------------------------------------------
 # One preprocessing pipeline (fitted on training data only, inside each model)
 # --------------------------------------------------------------------------
-def build_preprocessor(predictors: list[str]):
+def build_preprocessor(predictors: list[str], scale: bool = True):
     """ColumnTransformer shared by every model.
 
     - continuous: median imputation (cd40 has recoded missing values) + scaling
+      (``scale=False`` for trees, so split thresholds stay in clinical units)
     - treatment arm: one-hot, ZDV (code 0) as the dropped reference
     - binary flags: most-frequent imputation, passed through as 0/1
     Fit it only on training data, as the first step of a model Pipeline.
@@ -395,10 +396,584 @@ def build_preprocessor(predictors: list[str]):
     return ColumnTransformer(
         [
             ("cont", Pipeline([("impute", SimpleImputer(strategy="median")),
-                               ("scale", StandardScaler())]), cont),
+                               ("scale", StandardScaler() if scale else "passthrough")]), cont),
             ("arm", OneHotEncoder(categories=[sorted(ARM_LABELS)], drop="first", sparse_output=False,
                                   handle_unknown="error"), cat),
             ("bin", SimpleImputer(strategy="most_frequent"), binary),
         ],
         verbose_feature_names_out=False,
     ).set_output(transform="pandas")
+
+
+# --------------------------------------------------------------------------
+# Descriptive survival (Step 6)
+# --------------------------------------------------------------------------
+def rmst_with_ci(kmf, t: float) -> tuple[float, float, float]:
+    """Restricted mean survival time up to ``t`` (area under the KM curve) with a 95% CI.
+
+    Variance: Greenwood-type formula (Klein and Moeschberger), sum over event
+    times t_i <= t of A_i^2 * d_i / (n_i * (n_i - d_i)), where A_i is the area
+    under the KM curve between t_i and t.
+    """
+    times = kmf.survival_function_.index.to_numpy()
+    grid = np.append(times[times < t], t)
+    s_left = kmf.predict(grid[:-1]).to_numpy()
+    areas = s_left * np.diff(grid)
+    rmst = float(areas.sum())
+    et = kmf.event_table
+    et = et[(et.index > 0) & (et.index <= t) & (et["observed"] > 0)]
+    var = 0.0
+    for ti, row in et.iterrows():
+        n, d = row["at_risk"], row["observed"]
+        if n > d:
+            var += areas[grid[:-1] >= ti].sum() ** 2 * d / (n * (n - d))
+    se = float(np.sqrt(var))
+    return rmst, rmst - 1.96 * se, rmst + 1.96 * se
+
+
+def km_risk_with_ci(kmf, t: float) -> tuple[float, float, float]:
+    """Absolute risk 1 - S(t) with its 95% CI from the KM confidence band."""
+    s = float(kmf.predict(t))
+    ci = kmf.confidence_interval_survival_function_
+    ci_t = ci[ci.index <= t].iloc[-1]
+    lo_s, hi_s = float(ci_t.iloc[0]), float(ci_t.iloc[1])
+    return 1 - s, 1 - hi_s, 1 - lo_s
+
+
+def km_summary(df: pd.DataFrame, horizons: list[int]) -> pd.DataFrame:
+    """Risk and RMST at each horizon for one group of subjects."""
+    from lifelines import KaplanMeierFitter
+
+    kmf = KaplanMeierFitter().fit(df[TIME_COL], df[EVENT_COL])
+    rows = []
+    for h in horizons:
+        r, rlo, rhi = km_risk_with_ci(kmf, h)
+        m, mlo, mhi = rmst_with_ci(kmf, h)
+        rows.append({
+            "horizon_days": h,
+            "at_risk": int((df[TIME_COL] >= h).sum()),
+            "risk (1 - KM)": f"{r:.1%} ({rlo:.1%} to {rhi:.1%})",
+            "RMST days": f"{m:.0f} ({mlo:.0f} to {mhi:.0f})",
+            "event-free days lost": f"{h - m:.0f}",
+        })
+    return pd.DataFrame(rows).set_index("horizon_days")
+
+
+def group_survival_table(df: pd.DataFrame, col: str, labels: dict, horizon: int) -> pd.DataFrame:
+    """n, events, risk and RMST at ``horizon`` per group, plus the log-rank p-value."""
+    from lifelines import KaplanMeierFitter
+    from lifelines.statistics import multivariate_logrank_test
+
+    rows = []
+    for code, label in labels.items():
+        d = df[df[col] == code]
+        if len(d) == 0:
+            continue
+        kmf = KaplanMeierFitter().fit(d[TIME_COL], d[EVENT_COL])
+        r, rlo, rhi = km_risk_with_ci(kmf, horizon)
+        m, mlo, mhi = rmst_with_ci(kmf, horizon)
+        rows.append({"variable": col, "group": label, "n": len(d), "events": int(d[EVENT_COL].sum()),
+                     f"risk at {horizon} d": f"{r:.1%} ({rlo:.1%} to {rhi:.1%})",
+                     f"RMST {horizon} d": f"{m:.0f} ({mlo:.0f} to {mhi:.0f})"})
+    out = pd.DataFrame(rows)
+    p = multivariate_logrank_test(df[TIME_COL], df[col], df[EVENT_COL]).p_value
+    out["log-rank p"] = f"{p:.2g}"
+    return out.set_index(["variable", "group"])
+
+
+def plot_km_by_group(ax, df: pd.DataFrame, col: str, labels: dict, horizons=None, title=None):
+    """Overlay KM curves (95% CI bands) for each group on one axis."""
+    from lifelines import KaplanMeierFitter
+
+    for code, label in labels.items():
+        d = df[df[col] == code]
+        if len(d):
+            KaplanMeierFitter(label=f"{label} (n={len(d)})").fit(d[TIME_COL], d[EVENT_COL]).plot_survival_function(
+                ax=ax, ci_show=True)
+    for h in horizons or []:
+        ax.axvline(h, color="grey", ls=":", lw=1)
+    ax.set(xlabel="Days since randomisation", ylabel="Event-free probability", ylim=(0.5, 1.0),
+           title=title or col)
+    ax.legend(fontsize=8, loc="lower left")
+    return ax
+
+
+def cd4_group(cd4: pd.Series) -> pd.Series:
+    """Baseline CD4 band: 0 = <250, 1 = 250-349, 2 = >=350 cells/mm3 (missing stays NaN)."""
+    return pd.cut(cd4, [-np.inf, 250, 350, np.inf], right=False, labels=[0, 1, 2]).astype(float)
+
+
+CD4_LABELS = {0: "CD4 <250", 1: "CD4 250-349", 2: "CD4 >=350"}
+
+
+# --------------------------------------------------------------------------
+# Cox models in clinical units (Step 7)
+# --------------------------------------------------------------------------
+from sklearn.base import BaseEstimator, TransformerMixin  # noqa: E402
+
+# column -> (new name, divisor) so hazard ratios read "per clinical unit"
+CLINICAL_UNITS = {
+    "age": ("age_per_10y", 10),
+    "wtkg": ("weight_per_10kg", 10),
+    "karnof": ("karnofsky_per_10pts", 10),
+    "preanti": ("prior_ARV_per_year", 365.25),
+    "cd40": ("CD4_per_100", 100),
+    "cd80": ("CD8_per_100", 100),
+}
+
+
+class ClinicalUnits(BaseEstimator, TransformerMixin):
+    """Impute (median learned on fit data), rescale to clinical units, one-hot the arm.
+
+    Used for Cox models so hazard ratios are per 10 years, per 100 CD4 cells, etc.
+    Fitted on training data only, like every other preprocessing step.
+    """
+
+    def __init__(self, predictors: list[str] | None = None):
+        self.predictors = predictors
+
+    def fit(self, X: pd.DataFrame, y=None):
+        cols = self.predictors or list(X.columns)
+        self.medians_ = X[[c for c in cols if c in CLINICAL_UNITS]].median()
+        self.binary_modes_ = X[[c for c in cols if c not in CLINICAL_UNITS and c != "trt"]].mode().iloc[0]
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        cols = self.predictors or list(X.columns)
+        out = pd.DataFrame(index=X.index)
+        for c in cols:
+            if c in CLINICAL_UNITS:
+                name, div = CLINICAL_UNITS[c]
+                out[name] = X[c].fillna(self.medians_[c]) / div
+            elif c == "trt":
+                for code, arm in ARM_LABELS.items():
+                    if code != 0:
+                        out[f"arm_{arm}"] = (X[c] == code).astype(int)
+            else:
+                out[c] = X[c].fillna(self.binary_modes_[c]).astype(int)
+        return out
+
+
+def cox_risk_at(cph, X: pd.DataFrame, horizon: float) -> np.ndarray:
+    """Predicted absolute risk 1 - S(horizon | x) from a fitted lifelines Cox model."""
+    surv = cph.predict_survival_function(X, times=[horizon])
+    return 1 - surv.T.iloc[:, 0].to_numpy()
+
+
+def split_at(df: pd.DataFrame, cut: float, start_col="start", stop_col="stop") -> pd.DataFrame:
+    """Episode-split survival data at ``cut`` days (counting-process format).
+
+    Each subject gets one row for [0, min(time, cut)] and, if still at risk, one
+    for [cut, time]; the event sits on the last row. ``late`` = 1 on the second row.
+    """
+    early = df.copy()
+    early[start_col] = 0.0
+    early[stop_col] = np.minimum(df[TIME_COL], cut)
+    early[EVENT_COL] = np.where(df[TIME_COL] <= cut, df[EVENT_COL], 0)
+    early["late"] = 0
+    late = df[df[TIME_COL] > cut].copy()
+    late[start_col] = float(cut)
+    late[stop_col] = late[TIME_COL]
+    late["late"] = 1
+    return pd.concat([early, late]).sort_values([ID_COL, start_col]).reset_index(drop=True)
+
+
+def hr_table(cph, title: str | None = None) -> pd.DataFrame:
+    """Hazard ratios with 95% CI and p-value from a lifelines Cox model."""
+    s = cph.summary
+    out = pd.DataFrame({
+        "HR": s["exp(coef)"], "95% CI low": s["exp(coef) lower 95%"],
+        "95% CI high": s["exp(coef) upper 95%"], "p": s["p"],
+    }).round(3)
+    if title:
+        out.columns = pd.MultiIndex.from_product([[title], out.columns])
+    return out
+
+
+def plt_ticker():
+    import matplotlib.ticker as mticker
+
+    return mticker
+
+
+def plot_forest(ax, hr: pd.DataFrame, title="Multivariable Cox model"):
+    """Forest plot of hazard ratios (log scale) with 95% CIs."""
+    hr = hr.iloc[::-1]
+    y = np.arange(len(hr))
+    sig = (hr["95% CI low"] > 1) | (hr["95% CI high"] < 1)
+    ax.errorbar(hr["HR"], y, xerr=[hr["HR"] - hr["95% CI low"], hr["95% CI high"] - hr["HR"]],
+                fmt="none", ecolor="grey", capsize=2)
+    ax.scatter(hr["HR"], y, c=np.where(sig, "C3", "C0"), zorder=3)
+    ax.axvline(1, color="black", lw=1)
+    ax.set_xscale("log")
+    ticks = [0.2, 0.3, 0.5, 0.7, 1, 1.5, 2, 3]
+    lo, hi = hr["95% CI low"].min(), hr["95% CI high"].max()
+    ax.set_xticks([t for t in ticks if lo / 1.2 <= t <= hi * 1.2] or [1])
+    ax.get_xaxis().set_major_formatter(plt_ticker().ScalarFormatter())
+    ax.minorticks_off()
+    ax.set_yticks(y, hr.index)
+    ax.set(xlabel="Hazard ratio (log scale, 95% CI)", title=title)
+    return ax
+
+
+# --------------------------------------------------------------------------
+# Fixed-horizon labels and metrics (Step 8)
+# --------------------------------------------------------------------------
+def fixed_horizon_labels(df: pd.DataFrame, horizon: int) -> tuple[pd.Series, pd.Series]:
+    """Binary label at ``horizon`` using no information after the horizon.
+
+    - 1: event on or before the horizon
+    - 0: followed beyond the horizon without the event
+    - unknown (mask False): censored before the horizon -> excluded, never set to 0
+    Returns (known mask, label for known rows).
+    """
+    t, e = df[TIME_COL], df[EVENT_COL]
+    event = (t <= horizon) & (e == 1)
+    known = event | (t > horizon)
+    return known, event[known].astype(int)
+
+
+def binary_metrics(y: np.ndarray, p: np.ndarray, base_rate: float) -> dict:
+    """AUROC, AUPRC (vs prevalence), Brier score and Brier skill score vs ``base_rate``."""
+    from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+
+    y, p = np.asarray(y), np.asarray(p)
+    brier = brier_score_loss(y, p)
+    brier_ref = brier_score_loss(y, np.full_like(p, base_rate, dtype=float))
+    return {"n": len(y), "events": int(y.sum()), "prevalence": round(y.mean(), 3),
+            "AUROC": round(roc_auc_score(y, p), 3), "AUPRC": round(average_precision_score(y, p), 3),
+            "Brier": round(brier, 4), "BSS": round(1 - brier / brier_ref, 3)}
+
+
+def leaf_rules(tree_pipeline) -> dict[int, str]:
+    """Plain-language rule (path from the root) for every leaf of a fitted tree pipeline."""
+    tree = tree_pipeline[-1].tree_
+    names = list(tree_pipeline[:-1].get_feature_names_out())
+    rules = {}
+
+    def walk(node, conds):
+        if tree.children_left[node] == -1:
+            rules[node] = " AND ".join(conds) or "all subjects"
+            return
+        f, thr = names[tree.feature[node]], tree.threshold[node]
+        walk(tree.children_left[node], conds + [f"{f} <= {thr:g}"])
+        walk(tree.children_right[node], conds + [f"{f} > {thr:g}"])
+
+    walk(0, [])
+    return rules
+
+
+def leaf_table(tree_pipeline, X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
+    """For each tree leaf: its rule, the risk learned on training data, and validation n, events, observed rate."""
+    pre, tree = tree_pipeline[:-1], tree_pipeline[-1]
+    leaves = tree.apply(pre.transform(X))
+    value = tree.tree_.value[:, 0, :]
+    pred = value[:, 1] / value.sum(axis=1)
+    t = pd.DataFrame({"leaf": leaves, "y": y.to_numpy()}).groupby("leaf")["y"].agg(["size", "sum", "mean"])
+    t.columns = ["validation n", "validation events", "observed rate"]
+    t.insert(0, "predicted risk (train)", pred[t.index].round(3))
+    t.insert(0, "rule", pd.Series(leaf_rules(tree_pipeline)).reindex(t.index))
+    t["observed rate"] = t["observed rate"].round(3)
+    return t.sort_values("predicted risk (train)", ascending=False)
+
+
+# --------------------------------------------------------------------------
+# Explanation (Step 9)
+# --------------------------------------------------------------------------
+# Clinically related inputs are shuffled together, so correlated measurements
+# cannot hide each other's importance
+PREDICTOR_GROUPS = {
+    "treatment arm": ["trt"],
+    "CD4 count": ["cd40"],
+    "CD8 count": ["cd80"],
+    "disease stage (symptoms, Karnofsky)": ["symptom", "karnof"],
+    "treatment history (ARV, ZDV, duration)": ["str2", "z30", "preanti", "oprior"],
+    "demographics (age, weight, gender, race)": ["age", "wtkg", "gender", "race"],
+    "risk group (sex, drugs, haemophilia)": ["homo", "drugs", "hemo"],
+}
+
+
+def grouped_permutation_importance(predict_fn, X: pd.DataFrame, y, groups: dict, n_repeats: int = 30,
+                                   seed: int = 0, metric=None) -> pd.DataFrame:
+    """Drop in ``metric`` (default AUROC) when each group of columns is shuffled together (same row order)."""
+    from sklearn.metrics import roc_auc_score
+
+    metric = metric or roc_auc_score
+    rng = np.random.default_rng(seed)
+    y = np.asarray(y)
+    base = metric(y, predict_fn(X))
+    rows = []
+    for name, cols in groups.items():
+        drops = []
+        for _ in range(n_repeats):
+            Xp = X.copy()
+            perm = rng.permutation(len(X))
+            Xp[cols] = X[cols].to_numpy()[perm]
+            drops.append(base - metric(y, predict_fn(Xp)))
+        drops = np.array(drops)
+        rows.append({"group": name, "mean AUROC drop": drops.mean(),
+                     "2.5%": np.percentile(drops, 2.5), "97.5%": np.percentile(drops, 97.5)})
+    out = pd.DataFrame(rows).set_index("group").sort_values("mean AUROC drop", ascending=False)
+    out.attrs["baseline"] = base
+    return out.round(4)
+
+
+# --------------------------------------------------------------------------
+# Discrimination and uncertainty (Step 10)
+# --------------------------------------------------------------------------
+def surv_array(df: pd.DataFrame):
+    """scikit-survival structured array (event, time)."""
+    from sksurv.util import Surv
+
+    return Surv.from_arrays(df[EVENT_COL].astype(bool).to_numpy(), df[TIME_COL].to_numpy())
+
+
+def survival_metrics(train_df: pd.DataFrame, eval_df: pd.DataFrame, risk_by_h: dict, lp: np.ndarray,
+                     horizons: list[int]) -> pd.DataFrame:
+    """Censoring-aware metrics for a survival model on ``eval_df``.
+
+    - Harrell's and Uno's C-index (Uno: inverse-probability-of-censoring weighted, truncated at max horizon)
+    - cumulative/dynamic time-dependent AUC at each horizon
+    - IPCW Brier score at each horizon, and Brier skill score vs the KM (average-risk) baseline
+    ``risk_by_h`` maps horizon -> predicted risk 1 - S(h | x); ``lp`` is the linear predictor (higher = riskier).
+    """
+    from lifelines import KaplanMeierFitter
+    from sksurv.metrics import brier_score, concordance_index_censored, concordance_index_ipcw, cumulative_dynamic_auc
+
+    y_tr, y_ev = surv_array(train_df), surv_array(eval_df)
+    harrell = concordance_index_censored(y_ev["event"], y_ev["time"], lp)[0]
+    uno = concordance_index_ipcw(y_tr, y_ev, lp, tau=max(horizons))[0]
+    km = KaplanMeierFitter().fit(train_df[TIME_COL], train_df[EVENT_COL])
+    rows = []
+    for h in horizons:
+        auc, _ = cumulative_dynamic_auc(y_tr, y_ev, risk_by_h[h], [h])
+        _, bs = brier_score(y_tr, y_ev, 1 - risk_by_h[h], [h])
+        _, bs_km = brier_score(y_tr, y_ev, np.full(len(eval_df), float(km.predict(h))), [h])
+        rows.append({"horizon (days)": h, "Harrell C": round(harrell, 3), "Uno C": round(uno, 3),
+                     "time-dependent AUC": round(float(auc[0]), 3), "IPCW Brier": round(float(bs[0]), 4),
+                     "KM-baseline Brier": round(float(bs_km[0]), 4),
+                     "Brier skill score": round(1 - float(bs[0]) / float(bs_km[0]), 3)})
+    return pd.DataFrame(rows).set_index("horizon (days)")
+
+
+def paired_bootstrap(y, preds: dict, reference: str, n_boot: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """Paired bootstrap of metric differences (model - reference) on the same patients.
+
+    Each resample draws patients once and scores every model on that same resample.
+    A 95% interval that crosses 0 is not evidence that one model is better.
+    """
+    from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+
+    y = np.asarray(y)
+    rng = np.random.default_rng(seed)
+    metrics = {"AUROC": roc_auc_score, "AUPRC": average_precision_score, "Brier": brier_score_loss}
+    diffs = {(m, k): [] for m in preds if m != reference for k in metrics}
+    for _ in range(n_boot):
+        idx = rng.integers(0, len(y), len(y))
+        if y[idx].min() == y[idx].max():
+            continue
+        ref = {k: f(y[idx], preds[reference][idx]) for k, f in metrics.items()}
+        for m, p in preds.items():
+            if m == reference:
+                continue
+            for k, f in metrics.items():
+                diffs[(m, k)].append(f(y[idx], p[idx]) - ref[k])
+    rows = []
+    for (m, k), d in diffs.items():
+        d = np.array(d)
+        full = metrics[k](y, preds[m]) - metrics[k](y, preds[reference])
+        lo, hi = np.percentile(d, [2.5, 97.5])
+        better = (lo > 0) if k != "Brier" else (hi < 0)
+        worse = (hi < 0) if k != "Brier" else (lo > 0)
+        rows.append({"model": m, "metric": k, f"difference vs {reference}": round(full, 4),
+                     "95% CI low": round(lo, 4), "95% CI high": round(hi, 4),
+                     "verdict": "better" if better else ("worse" if worse else "no clear difference")})
+    return pd.DataFrame(rows).set_index(["model", "metric"])
+
+
+def bootstrap_ci(y, p, metric, n_boot: int = 2000, seed: int = 0) -> tuple[float, float, float]:
+    """Point estimate and percentile 95% CI of ``metric(y, p)``."""
+    y, p = np.asarray(y), np.asarray(p)
+    rng = np.random.default_rng(seed)
+    vals = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, len(y), len(y))
+        if y[idx].min() != y[idx].max():
+            vals.append(metric(y[idx], p[idx]))
+    return float(metric(y, p)), float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+
+# --------------------------------------------------------------------------
+# Calibration (Step 11)
+# --------------------------------------------------------------------------
+def _logit(p):
+    p = np.clip(np.asarray(p, dtype=float), 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+
+def calibration_summary(y, p) -> dict:
+    """Calibration-in-the-large, calibration slope (logistic recalibration) and ECE (10 quantile bins)."""
+    import statsmodels.api as sm
+
+    y, p = np.asarray(y), np.asarray(p)
+    fit = sm.GLM(y, sm.add_constant(_logit(p)), family=sm.families.Binomial()).fit()
+    slope = float(fit.params[1])
+    lo, hi = fit.conf_int()[1]
+    bins = pd.qcut(p, 10, labels=False, duplicates="drop")
+    d = pd.DataFrame({"y": y, "p": p, "b": bins}).groupby("b").agg(y=("y", "mean"), p=("p", "mean"), n=("y", "size"))
+    ece = float((d["n"] * (d["y"] - d["p"]).abs()).sum() / d["n"].sum())
+    return {"mean predicted": round(p.mean(), 3), "observed rate": round(y.mean(), 3),
+            "calibration-in-the-large": round(y.mean() - p.mean(), 3),
+            "calibration slope": round(slope, 2), "slope 95% CI": f"{lo:.2f} to {hi:.2f}", "ECE": round(ece, 3)}
+
+
+def reliability_table(y, p, n_bins: int = 5) -> pd.DataFrame:
+    """Observed vs predicted risk per quantile bin, with Wilson 95% CI for the observed rate."""
+    from statsmodels.stats.proportion import proportion_confint
+
+    y, p = np.asarray(y), np.asarray(p)
+    bins = pd.qcut(p, n_bins, labels=False, duplicates="drop")
+    rows = []
+    for b in sorted(np.unique(bins)):
+        m = bins == b
+        lo, hi = proportion_confint(y[m].sum(), m.sum(), method="wilson")
+        rows.append({"bin": int(b) + 1, "n": int(m.sum()), "events": int(y[m].sum()),
+                     "mean predicted": p[m].mean(), "observed": y[m].mean(), "CI low": lo, "CI high": hi})
+    return pd.DataFrame(rows).set_index("bin")
+
+
+def plot_reliability(ax, tables: dict, title: str):
+    """Reliability diagram: observed rate (Wilson 95% CI) against mean predicted risk per bin."""
+    lim = max(max(t["CI high"].max(), t["mean predicted"].max()) for t in tables.values()) * 1.05
+    ax.plot([0, lim], [0, lim], color="black", ls="--", lw=1, label="perfect calibration")
+    for i, (name, t) in enumerate(tables.items()):
+        ax.errorbar(t["mean predicted"] + i * 0.004, t["observed"],
+                    yerr=[t["observed"] - t["CI low"], t["CI high"] - t["observed"]],
+                    fmt="o-", capsize=3, label=name)
+    ax.set(xlim=(0, lim), ylim=(0, lim), xlabel="Mean predicted risk", ylabel="Observed rate (95% CI)", title=title)
+    ax.legend(fontsize=8)
+    return ax
+
+
+class PlattRecalibrator:
+    """Logistic recalibration of a risk score: p' = sigmoid(a + b * logit(p)). Fit on validation only."""
+
+    def fit(self, p, y):
+        from sklearn.linear_model import LogisticRegression
+
+        self.lr_ = LogisticRegression(C=1e6, max_iter=1000).fit(_logit(p).reshape(-1, 1), np.asarray(y))
+        return self
+
+    def transform(self, p):
+        return self.lr_.predict_proba(_logit(p).reshape(-1, 1))[:, 1]
+
+
+def cv_recalibration_gain(y, p, n_splits: int = 5, seed: int = 0) -> dict:
+    """Does Platt recalibration help? Fit on 4/5 of validation, score on the held-out 1/5, repeat.
+
+    Returns pooled out-of-fold Brier score before and after; recalibration is kept only if it lowers it.
+    """
+    from sklearn.metrics import brier_score_loss
+    from sklearn.model_selection import StratifiedKFold
+
+    y, p = np.asarray(y), np.asarray(p)
+    out = np.empty_like(p, dtype=float)
+    for tr, te in StratifiedKFold(n_splits, shuffle=True, random_state=seed).split(p, y):
+        out[te] = PlattRecalibrator().fit(p[tr], y[tr]).transform(p[te])
+    before, after = brier_score_loss(y, p), brier_score_loss(y, out)
+    return {"Brier before": round(before, 4), "Brier after (out-of-fold)": round(after, 4),
+            "keep recalibration": bool(after < before)}
+
+
+# --------------------------------------------------------------------------
+# Decisions (Step 12)
+# --------------------------------------------------------------------------
+def net_benefit(y, p, thresholds) -> np.ndarray:
+    """Net benefit = TP/n - FP/n * pt/(1-pt) at each threshold probability pt."""
+    y, p = np.asarray(y), np.asarray(p)
+    n = len(y)
+    out = []
+    for pt in thresholds:
+        flag = p >= pt
+        tp, fp = (flag & (y == 1)).sum(), (flag & (y == 0)).sum()
+        out.append(tp / n - fp / n * pt / (1 - pt))
+    return np.array(out)
+
+
+def decision_curve(y, preds: dict, thresholds) -> pd.DataFrame:
+    """Net benefit of each model, 'monitor everyone' and 'monitor no one' across thresholds."""
+    y = np.asarray(y)
+    prev = y.mean()
+    d = {"monitor no one": np.zeros(len(thresholds)),
+         "monitor everyone": np.array([prev - (1 - prev) * pt / (1 - pt) for pt in thresholds])}
+    for name, p in preds.items():
+        d[name] = net_benefit(y, p, thresholds)
+    return pd.DataFrame(d, index=pd.Index(np.round(thresholds, 3), name="threshold"))
+
+
+def workload(y, p, threshold: float, per: int = 100) -> dict:
+    """Alerts, failures found and missed per ``per`` patients at a threshold, plus PPV and sensitivity."""
+    y, p = np.asarray(y), np.asarray(p)
+    flag = p >= threshold
+    n = len(y)
+    tp, fp = int((flag & (y == 1)).sum()), int((flag & (y == 0)).sum())
+    fn = int((~flag & (y == 1)).sum())
+    return {"threshold": round(threshold, 3), f"alerts per {per}": round(per * flag.mean(), 1),
+            f"failures found per {per}": round(per * tp / n, 1), f"failures missed per {per}": round(per * fn / n, 1),
+            "sensitivity": round(tp / max(tp + fn, 1), 3), "PPV": round(tp / max(tp + fp, 1), 3),
+            "alerts per failure found": round(flag.sum() / max(tp, 1), 1)}
+
+
+# --------------------------------------------------------------------------
+# Subgroups (Step 13)
+# --------------------------------------------------------------------------
+def subgroup_report(df: pd.DataFrame, y, p, threshold: float, groups: dict, min_events: int = 10) -> pd.DataFrame:
+    """Per subgroup: n, events, observed vs predicted risk, AUROC, sensitivity and alert rate at the threshold.
+
+    Groups with fewer than ``min_events`` events are flagged as too small to judge, never as fair.
+    """
+    from sklearn.metrics import roc_auc_score
+    from statsmodels.stats.proportion import proportion_confint
+
+    y, p = np.asarray(y), np.asarray(p)
+    rows = []
+    for col, labels in groups.items():
+        for code, label in labels.items():
+            m = (df[col] == code).to_numpy()
+            if m.sum() == 0:
+                continue
+            ys, ps = y[m], p[m]
+            ev = int(ys.sum())
+            flag = ps >= threshold
+            lo, hi = proportion_confint(ev, m.sum(), method="wilson")
+            rows.append({
+                "variable": col, "group": label, "n": int(m.sum()), "events": ev,
+                "observed (95% CI)": f"{ys.mean():.1%} ({lo:.1%}-{hi:.1%})",
+                "mean predicted": f"{ps.mean():.1%}",
+                "AUROC": round(roc_auc_score(ys, ps), 3) if 0 < ev < m.sum() else np.nan,
+                "sensitivity": round((flag & (ys == 1)).sum() / ev, 2) if ev else np.nan,
+                "alerts per 100": round(100 * flag.mean(), 1),
+                "flag": "too few events to judge" if ev < min_events else "",
+            })
+    return pd.DataFrame(rows).set_index(["variable", "group"])
+
+
+# --------------------------------------------------------------------------
+# Saving the final model (Step 14)
+# --------------------------------------------------------------------------
+class SavedRiskModel:
+    """Self-contained final model: preprocessing + Cox model + optional recalibration + agreed threshold.
+
+    ``predict_risk(X_raw)`` returns the probability of failure by ``horizon`` days for raw predictor rows.
+    """
+
+    def __init__(self, preprocessor, cox, horizon, threshold, recalibrator=None, metadata=None):
+        self.preprocessor, self.cox, self.horizon = preprocessor, cox, horizon
+        self.threshold, self.recalibrator, self.metadata = threshold, recalibrator, metadata or {}
+
+    def predict_risk(self, X: pd.DataFrame) -> np.ndarray:
+        p = cox_risk_at(self.cox, self.preprocessor.transform(X), self.horizon)
+        return self.recalibrator.transform(p) if self.recalibrator is not None else p
+
+    def flag(self, X: pd.DataFrame) -> np.ndarray:
+        return self.predict_risk(X) >= self.threshold
