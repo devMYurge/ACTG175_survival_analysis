@@ -6,7 +6,11 @@ AI for Healthcare (AI4HC) final group project. Survival analysis and fixed-horiz
 
 ## Introduction and purpose
 
-_TODO (Step 1):_ motivation, clinical question, the decision the model supports, intended users, success criteria.
+- **Motivation:** in HIV care, a few patients fail treatment early (CD4 decline, AIDS-defining event or death), and clinics can only intensify monitoring for some of them. We ask whether baseline information can tell the clinic who to prioritise.
+- **Clinical question:** at the start of antiretroviral therapy, which adults with HIV and CD4 200 to 500 cells/mm³ are at high risk of treatment failure within 2 years?
+- **Decision supported:** flag patients for intensified monitoring (CD4 every 4 weeks instead of 12, adherence counselling, early regimen review), with an assumed capacity of 20 slots per 100 patients. The model never decides to withhold or change treatment.
+- **Intended users:** HIV clinicians and nurse case managers, with the clinic manager who plans capacity.
+- **Success criteria:** ranking at least as good as a reference Cox model; calibration slope within 0.8 to 1.2; positive net benefit over "monitor everyone" and "monitor no one"; no subgroup with sensitivity more than 10 points below the overall value without a documented mitigation (Step 1).
 
 ## Project structure
 
@@ -58,8 +62,20 @@ Open `ACTG175_survival_analysis.ipynb`, select the `actg175_survival` kernel, th
 
 ## Model evaluation
 
-_TODO (Steps 10 to 14):_ metrics, calibration, threshold and its trade-offs.
-
+Final model: **Cox proportional hazards on 16 baseline predictors**, 2-year horizon with no recalibration. The test set opened once in Step 14 (383 patients with a known 2-year outcome, 67 failures).
+ 
+| Metric (2 years) | Value (95% CI) |
+|---|---|
+| AUROC | 0.749 (0.685 to 0.808) |
+| AUPRC (prevalence 0.175) | 0.390 (0.291 to 0.502) |
+| Brier score / skill score | 0.1289 (0.1069 to 0.1521) / 0.108 |
+| Harrell's C / Uno's C (423 patients) | 0.695 (0.645 to 0.745) / 0.729 |
+| Calibration | predicted 17.7% vs observed 17.5%, slope 1.08 (0.72 to 1.44) |
+ 
+- **Model comparison:** logistic regression is indistinguishable (AUROC +0.003, CI −0.014 to 0.022); random forest and decision tree are worse. We keep the Cox model: it is simpler, handles censoring and gives hazard ratios.
+- **Decision threshold:** predicted 2-year risk ≥ 0.256, which flags 20 per 100 patients (the assumed capacity). It was fixed on validation before the test set was opened.
+- **Trade-offs at the threshold (per 100 patients):** 19.8 alerts, 7.8 failures found, 9.7 missed (sensitivity 0.45, PPV 0.40, 2.5 alerts per failure found). The alert catches fewer than half of the failures, so it adds to routine CD4 monitoring and cannot replace it.
+- **Subgroups:** women (6 events) and ZDV+zalcitabine (9 events) are too small to judge; sensitivity is lower under age 40 (0.34) and with IV drug use (0.30). Details in Step 13 and `MODEL_CARD.md`.
 ## Reproducibility
 
 | Item | Value |
@@ -71,4 +87,4 @@ _TODO (Steps 10 to 14):_ metrics, calibration, threshold and its trade-offs.
 
 ## Team
 
-_TODO:_ names and roles (see `CONTRIBUTING.md`).
+Group 4: Gonzalo Jimenez, Maxim Khodzhaev, David Velasco and Miguel Yu
