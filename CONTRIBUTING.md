@@ -41,13 +41,13 @@ Fill in names. The rubric weight shows where effort pays off.
 
 | Notebook steps | Rubric row (weight) | Owner | Reviewer |
 |---|---|---|---|
-| 1. Clinical framing, 3. Data and cohort | 1 (12%) | Miguel | |
-| 2. Setup, 5. Leakage and split | 2 (16%) | Miguel | |
-| 4. EDA, 6. Descriptive survival | 3 (13%) | | |
-| 7. Cox, 8. Fixed-horizon models, 9. Explainability | 4 (16%) | | |
-| 10. Discrimination, 11. Calibration | 5 (15%) | | |
-| 12. Thresholds and DCA, 13. Fairness | 6 (12%) | | |
-| 14. Final test, 15. Model card, slides | 7 (16%) | | |
+| 1. Clinical framing, 3. Data and cohort | 1 (12%) | Miguel | Gonzalo |
+| 2. Setup, 5. Leakage and split | 2 (16%) | Miguel | Gonzalo |
+| 4. EDA, 6. Descriptive survival | 3 (13%) | Miguel | Gonzalo |
+| 7. Cox, 8. Fixed-horizon models, 9. Explainability | 4 (16%) | Miguel | Gonzalo |
+| 10. Discrimination, 11. Calibration | 5 (15%) | Miguel | Gonzalo |
+| 12. Thresholds and DCA, 13. Fairness | 6 (12%) | Miguel | Gonzalo |
+| 14. Final test, 15. Model card, slides | 7 (16%) | Miguel, Gonzalo | Gonzalo, Miguel |
 
 ## Data and split integrity
 
