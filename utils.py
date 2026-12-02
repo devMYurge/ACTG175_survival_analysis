@@ -977,3 +977,113 @@ class SavedRiskModel:
 
     def flag(self, X: pd.DataFrame) -> np.ndarray:
         return self.predict_risk(X) >= self.threshold
+
+
+# --------------------------------------------------------------------------
+# Revision additions: PH remedy for prediction, IPCW, subgroup trade-offs,
+# placeholder scan (Steps 3, 7.5, 9.5, 10.3, 12.3, 13.1, 14.5, 15)
+# --------------------------------------------------------------------------
+def out_of_range_counts(df: pd.DataFrame, col: str, low: float, high: float) -> pd.Series:
+    """How many subjects fall below / inside / above a screening range (e.g. CD4 200-500 at trial entry)."""
+    v = df[col]
+    return pd.Series({f"{col} < {low}": int((v < low).sum()),
+                      f"{low} <= {col} <= {high}": int(v.between(low, high).sum()),
+                      f"{col} > {high}": int((v > high).sum()),
+                      "missing": int(v.isna().sum())}, name="subjects")
+
+
+def piecewise_cox_risk(ctv, ep_train: pd.DataFrame, X_new: pd.DataFrame, var: str, inter: str,
+                       cut: float, horizon: float) -> np.ndarray:
+    """Absolute risk by ``horizon`` from a Cox model whose ``var`` effect changes at ``cut`` days.
+
+    ``ctv`` is a lifelines CoxTimeVaryingFitter fitted on episode-split training data ``ep_train``
+    (from ``split_at``) with the interaction column ``inter`` = var x (time > cut). The Breslow baseline
+    hazard is recomputed here from the uncentred linear predictor so that prediction is self-consistent.
+    Returns 1 - exp(-H(horizon | x)) for each row of ``X_new`` (clinical units, no interaction column).
+    """
+    b = ctv.params_
+    cols = list(b.index)
+    eta_ep = ep_train[cols].to_numpy() @ b.to_numpy()
+    start, stop = ep_train["start"].to_numpy(), ep_train["stop"].to_numpy()
+    ev = ep_train[EVENT_COL].to_numpy() == 1
+    times = np.unique(stop[ev & (stop <= horizon)])
+    dH0 = np.array([ev[stop == t].sum() / np.exp(eta_ep[(start < t) & (stop >= t)]).sum() for t in times])
+    base_cols = [c for c in cols if c != inter]
+    eta_early = X_new[base_cols].to_numpy() @ b[base_cols].to_numpy()
+    eta_late = eta_early + X_new[var].to_numpy() * b[inter]
+    H = np.exp(eta_early)[:, None] * dH0[times <= cut].sum() + np.exp(eta_late)[:, None] * dH0[times > cut].sum()
+    return 1 - np.exp(-H[:, 0])
+
+
+def ipcw_weights(train_df: pd.DataFrame, eval_df: pd.DataFrame, horizon: float) -> pd.Series:
+    """Inverse-probability-of-censoring weights for fixed-horizon labels.
+
+    Patients with a known label get weight 1 / G(min(T, horizon)), where G is the Kaplan-Meier
+    estimate of *remaining uncensored*, fitted on the training set. Patients censored before the
+    horizon get weight 0 (they are excluded, but the others are up-weighted to represent them).
+    """
+    from lifelines import KaplanMeierFitter
+
+    km_c = KaplanMeierFitter().fit(train_df[TIME_COL], 1 - train_df[EVENT_COL])
+    known, _ = fixed_horizon_labels(eval_df, horizon)
+    t_eval = np.minimum(eval_df[TIME_COL], horizon)
+    # G evaluated just before the event time for events, at the horizon for survivors
+    g = km_c.survival_function_at_times(np.where(eval_df[TIME_COL] <= horizon, t_eval - 1e-6, horizon)).to_numpy()
+    w = np.where(known, 1 / np.clip(g, 1e-3, None), 0.0)
+    return pd.Series(w, index=eval_df.index)
+
+
+def sensitivity_gaps(sub: pd.DataFrame, overall_sens: float, min_events: int = 10, gap: float = 0.10) -> pd.DataFrame:
+    """Subgroups whose sensitivity is more than ``gap`` below the overall value (success criterion 4)."""
+    out = sub[["n", "events", "sensitivity", "alerts per 100"]].copy()
+    out["gap vs overall (points)"] = (100 * (out["sensitivity"] - overall_sens)).round(0)
+    out["judgeable"] = out["events"] >= min_events
+    out["breach (> 10 points below)"] = out["judgeable"] & (out["sensitivity"] < overall_sens - gap)
+    return out
+
+
+def gap_mitigation_tradeoff(y, p, group_mask, threshold: float, per: int = 100) -> dict:
+    """Cost of closing one group's sensitivity gap with a group-specific threshold.
+
+    Starting point: one threshold for everyone (``threshold``), which uses the available alerts.
+    A. Lower the group's threshold until its sensitivity reaches the overall value and keep everyone
+       else at ``threshold``: how many extra alerts (capacity overrun) and failures found?
+    B. Same group threshold, but raise everyone else's threshold so the total number of alerts stays
+       the same: how many failures are caught overall compared with the single threshold?
+    """
+    y, p, g = np.asarray(y), np.asarray(p), np.asarray(group_mask, bool)
+    n = len(y)
+    base_flag = p >= threshold
+    k = int(base_flag.sum())
+    overall_sens = (base_flag & (y == 1)).sum() / y.sum()
+    group_sens = (base_flag[g] & (y[g] == 1)).sum() / max(y[g].sum(), 1)
+    cand = np.sort(np.unique(p[g]))[::-1]
+    t_g = next((t for t in cand if ((p[g] >= t) & (y[g] == 1)).sum() / max(y[g].sum(), 1) >= overall_sens), cand[-1])
+    t_g = min(t_g, threshold)
+    flag_a = np.where(g, p >= t_g, base_flag)
+    n_g_alerts = int((p[g] >= t_g).sum())
+    rest = np.sort(p[~g])[::-1]
+    k_rest = max(k - n_g_alerts, 0)
+    t_rest = rest[k_rest - 1] if k_rest > 0 else np.inf
+    flag_b = np.where(g, p >= t_g, p >= t_rest)
+    found = lambda f: round(per * (f & (y == 1)).sum() / n, 1)
+    return {"group n (events)": f"{int(g.sum())} ({int(y[g].sum())})",
+            "group sensitivity now": round(group_sens, 2), "overall sensitivity now": round(overall_sens, 2),
+            "group threshold needed": round(float(t_g), 3),
+            "single threshold: alerts per 100": round(per * base_flag.mean(), 1),
+            "single threshold: failures found per 100": found(base_flag),
+            "A: alerts per 100 (capacity overrun)": round(per * flag_a.mean(), 1),
+            "A: failures found per 100": found(flag_a),
+            "B: threshold for everyone else": round(float(t_rest), 3),
+            "B: alerts per 100 (capacity kept)": round(per * flag_b.mean(), 1),
+            "B: failures found per 100": found(flag_b)}
+
+
+PLACEHOLDER_PATTERN = r"TODO|TBD|X/Y/Z|\?\?\?|<model name>|\be\.g\. v1\.0|Group number, names|lorem"
+
+
+def placeholder_hits(text: str) -> list[str]:
+    """Lines of a document that still contain template placeholders."""
+    import re
+
+    return [line.strip() for line in text.splitlines() if re.search(PLACEHOLDER_PATTERN, line)]

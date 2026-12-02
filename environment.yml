@@ -21,5 +21,6 @@ dependencies:
   # notebooks and collaboration
   - jupyterlab=4.2.5
   - ipykernel=6.29.5
+  - ipywidgets=8.1.5          # progress bars (removes the tqdm IProgress warning)
   - nbstripout=0.7.1          # strips notebook outputs on commit
   - pip
