@@ -1087,3 +1087,229 @@ def placeholder_hits(text: str) -> list[str]:
     import re
 
     return [line.strip() for line in text.splitlines() if re.search(PLACEHOLDER_PATTERN, line)]
+
+
+# --------------------------------------------------------------------------
+# Revision v3 additions: baselines, landmarking, pseudo-external validation,
+# censoring tipping point, decision-curve uncertainty, staff workload, run log
+# --------------------------------------------------------------------------
+def sentinel_scan(df: pd.DataFrame, cols: list[str] | None = None) -> pd.DataFrame:
+    """Look for typical 'unknown' codes: negative values, 99/999/9999, and non-0/1 values in binary flags."""
+    cols = cols or [c for c in df.columns if c != ID_COL]
+    rows = []
+    for c in cols:
+        v = df[c]
+        binary = set(v.dropna().unique()) <= {0, 1}
+        rows.append({"column": c, "negative values": int((v < 0).sum()),
+                     "999 or 9999": int(v.isin([999, 9999]).sum()),
+                     "exactly 99 (check plausibility)": int((v == 99).sum()),
+                     "binary flag": binary, "missing (NaN)": int(v.isna().sum())})
+    return pd.DataFrame(rows).set_index("column")
+
+
+def rmst_difference_bootstrap(df: pd.DataFrame, col: str, labels: dict, ref_code, horizon: float,
+                              n_boot: int = 500, seed: int = 0) -> pd.DataFrame:
+    """RMST (days, up to ``horizon``) of each group minus the reference group, with a bootstrap 95% CI."""
+    from lifelines import KaplanMeierFitter
+    from lifelines.utils import restricted_mean_survival_time
+
+    def rmst(d):
+        return restricted_mean_survival_time(KaplanMeierFitter().fit(d[TIME_COL], d[EVENT_COL]), t=horizon)
+
+    rng = np.random.default_rng(seed)
+    out = []
+    for code, lab in labels.items():
+        if code == ref_code:
+            continue
+        g, r = df[df[col] == code], df[df[col] == ref_code]
+        point = rmst(g) - rmst(r)
+        boots = [rmst(g.iloc[rng.integers(0, len(g), len(g))]) - rmst(r.iloc[rng.integers(0, len(r), len(r))])
+                 for _ in range(n_boot)]
+        out.append({"group": lab, f"RMST difference vs {labels[ref_code]} (days)": round(point, 1),
+                    "95% CI low": round(np.percentile(boots, 2.5), 1), "95% CI high": round(np.percentile(boots, 97.5), 1)})
+    return pd.DataFrame(out).set_index("group")
+
+
+def split_at_many(df: pd.DataFrame, cuts: list[float], start_col="start", stop_col="stop") -> pd.DataFrame:
+    """Episode-split at several cut points; adds ``period`` = 0, 1, ... for [0,c1], (c1,c2], ..."""
+    edges = [0.0] + list(cuts) + [np.inf]
+    parts = []
+    for k, (a, b) in enumerate(zip(edges[:-1], edges[1:])):
+        d = df[df[TIME_COL] > a].copy()
+        d[start_col] = a
+        d[stop_col] = np.minimum(d[TIME_COL], b)
+        d[EVENT_COL] = np.where(d[TIME_COL] <= b, d[EVENT_COL], 0)
+        d["period"] = k
+        parts.append(d)
+    return pd.concat(parts).sort_values([ID_COL, start_col]).reset_index(drop=True)
+
+
+def hr_by_period(ctv, var: str, n_periods: int) -> pd.DataFrame:
+    """Hazard ratio of ``var`` in each period from a model with var x period-indicator interactions."""
+    b = ctv.params_
+    V = pd.DataFrame(np.asarray(ctv.variance_matrix_), index=b.index, columns=b.index)
+    rows = []
+    for k in range(n_periods):
+        names = [var] + ([f"{var}_x_p{k}"] if k > 0 else [])
+        w = pd.Series(1.0, index=names)
+        est = float(b[names].sum())
+        se = float(np.sqrt(w @ V.loc[names, names] @ w))
+        rows.append({"period": k, "HR": np.exp(est), "95% CI low": np.exp(est - 1.96 * se), "95% CI high": np.exp(est + 1.96 * se)})
+    return pd.DataFrame(rows).set_index("period")
+
+
+def conditional_cox_risk(cph, X: pd.DataFrame, landmark: float, horizon: float) -> np.ndarray:
+    """P(T <= horizon | T > landmark, x) = 1 - S(horizon|x) / S(landmark|x) from a day-0 Cox model."""
+    s = cph.predict_survival_function(X, times=[landmark, horizon]).T.to_numpy()
+    return 1 - s[:, 1] / s[:, 0]
+
+
+def rule_strategy(y, flag, per: int = 100) -> dict:
+    """Workload of a yes/no rule (e.g. CD4 < 250), in the same format as ``workload``."""
+    return workload(y, np.asarray(flag, float), 0.5, per=per) | {"threshold": "rule"}
+
+
+def capacity_curve(y, score, capacities, per: int = 100, higher_is_riskier: bool = True) -> pd.DataFrame:
+    """Failures found per ``per`` patients when the top-k% by score are flagged, for each capacity k."""
+    y, s = np.asarray(y), np.asarray(score, float) * (1 if higher_is_riskier else -1)
+    n, order = len(y), np.argsort(-s, kind="stable")
+    rows = []
+    for cap in capacities:
+        k = int(round(n * cap / 100))
+        flag = np.zeros(n, bool)
+        flag[order[:k]] = True
+        rows.append({"alerts per 100": round(per * k / n, 1), "failures found per 100": round(per * (flag & (y == 1)).sum() / n, 2),
+                     "sensitivity": round((flag & (y == 1)).sum() / y.sum(), 3)})
+    return pd.DataFrame(rows, index=pd.Index(list(capacities), name="capacity per 100"))
+
+
+def net_benefit_bootstrap(y, strategies: dict, thresholds, n_boot: int = 500, seed: int = 0) -> pd.DataFrame:
+    """Net benefit with a percentile 95% band. ``strategies`` maps name -> risk score, or name -> ('flag', bool array)."""
+    y = np.asarray(y)
+    rng = np.random.default_rng(seed)
+
+    def nb(yy, s, pt):
+        if isinstance(s, tuple):
+            flag = s[1]
+        else:
+            flag = s >= pt
+        n = len(yy)
+        return (flag & (yy == 1)).sum() / n - (flag & (yy == 0)).sum() / n * pt / (1 - pt)
+
+    idx = [rng.integers(0, len(y), len(y)) for _ in range(n_boot)]
+    rows = []
+    for name, s in strategies.items():
+        for pt in thresholds:
+            point = nb(y, s, pt)
+            bs = [nb(y[i], (s[0], s[1][i]) if isinstance(s, tuple) else s[i], pt) for i in idx]
+            rows.append({"strategy": name, "threshold": round(pt, 2), "net benefit": point,
+                         "95% low": np.percentile(bs, 2.5), "95% high": np.percentile(bs, 97.5)})
+    return pd.DataFrame(rows)
+
+
+def censoring_tipping_point(train_df, eval_df, scores: dict, threshold_scores: dict, thresholds: dict,
+                            horizon: float, factors=(1, 2, 3, 5), n_draws: int = 500, seed: int = 0) -> pd.DataFrame:
+    """Informative-censoring scenarios for patients censored before ``horizon``.
+
+    Their probability of failing between censoring and the horizon is taken from the training Kaplan-Meier
+    curve (model-free, so no model is favoured), then made k times riskier: q_k = 1 - (1 - q)^k.
+    Outcomes are drawn ``n_draws`` times; known outcomes stay as observed. ``scores`` hold each model's risk for
+    ALL eval patients; flags use ``thresholds`` (fixed, from the main analysis).
+    """
+    from lifelines import KaplanMeierFitter
+    from sklearn.metrics import roc_auc_score
+
+    km = KaplanMeierFitter().fit(train_df[TIME_COL], train_df[EVENT_COL])
+    t, e = eval_df[TIME_COL].to_numpy(), eval_df[EVENT_COL].to_numpy()
+    known = (t > horizon) | (e == 1) & (t <= horizon)
+    y_obs = ((e == 1) & (t <= horizon)).astype(int)
+    cens = ~known
+    s_c = km.survival_function_at_times(t[cens]).to_numpy()
+    q = 1 - km.predict(horizon) / np.clip(s_c, 1e-6, None)
+    rng = np.random.default_rng(seed)
+    rows = []
+    for k in factors:
+        qk = 1 - (1 - q) ** k
+        res = {f"AUROC {n}": [] for n in scores} | {f"found per 100 {n}": [] for n in thresholds} | {"2-year failure rate": []}
+        for _ in range(n_draws):
+            y = y_obs.copy()
+            y[cens] = rng.random(cens.sum()) < qk
+            res["2-year failure rate"].append(y.mean())
+            for n, s in scores.items():
+                res[f"AUROC {n}"].append(roc_auc_score(y, s))
+            for n, thr in thresholds.items():
+                flag = threshold_scores[n] >= thr
+                res[f"found per 100 {n}"].append(100 * (flag & (y == 1)).sum() / len(y))
+        rows.append({"censored fail k times as often": k, "censored patients": int(cens.sum()),
+                     **{key: f"{np.mean(v):.3f} ({np.percentile(v, 2.5):.3f}-{np.percentile(v, 97.5):.3f})"
+                        for key, v in res.items()}})
+    return pd.DataFrame(rows).set_index("censored fail k times as often")
+
+
+def recalibration_hierarchy(y, p, threshold: float, n_splits: int = 5, seed: int = 0) -> pd.DataFrame:
+    """External-set recalibration options, cross-fitted (fit on 4/5, apply to 1/5):
+    none, intercept only (logit shift), logistic (intercept + slope), isotonic.
+    Reports Brier, calibration summary and the decision impact at a FIXED threshold."""
+    from sklearn.isotonic import IsotonicRegression
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import brier_score_loss, roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
+    from scipy.optimize import brentq
+
+    y, p = np.asarray(y), np.clip(np.asarray(p), 1e-6, 1 - 1e-6)
+    lp = _logit(p)
+    out = {k: np.zeros(len(y)) for k in ["none", "intercept only", "intercept + slope", "isotonic"]}
+    out["none"] = p
+    for tr, te in StratifiedKFold(n_splits, shuffle=True, random_state=seed).split(lp, y):
+        # intercept only: shift a so mean predicted equals observed rate on the fitting folds
+        a = brentq(lambda a: (1 / (1 + np.exp(-(lp[tr] + a)))).mean() - y[tr].mean(), -10, 10)
+        out["intercept only"][te] = 1 / (1 + np.exp(-(lp[te] + a)))
+        lr = LogisticRegression(C=1e6).fit(lp[tr].reshape(-1, 1), y[tr])
+        out["intercept + slope"][te] = lr.predict_proba(lp[te].reshape(-1, 1))[:, 1]
+        iso = IsotonicRegression(out_of_bounds="clip", y_min=1e-4, y_max=1 - 1e-4).fit(p[tr], y[tr])
+        out["isotonic"][te] = iso.predict(p[te])
+    rows = []
+    for name, q in out.items():
+        c = calibration_summary(y, q)
+        w = workload(y, q, threshold)
+        rows.append({"recalibration": name, "AUROC": round(roc_auc_score(y, q), 3), "Brier": round(brier_score_loss(y, q), 4),
+                     "mean predicted": c["mean predicted"], "observed": c["observed rate"],
+                     "calibration slope": c["calibration slope"], "ECE": c["ECE"],
+                     "alerts per 100": w["alerts per 100"], "failures found per 100": w["failures found per 100"],
+                     "failures missed per 100": w["failures missed per 100"]})
+    return pd.DataFrame(rows).set_index("recalibration")
+
+
+def staff_workload(alerts_per_100: float, found_per_100: float, weeks: int = 104, standard_every: int = 12,
+                   intensified_every: int = 4, minutes_per_visit: float = 20, per: int = 1000) -> dict:
+    """Translate alerts into extra monitoring visits and staff hours per ``per`` patients over ``weeks``."""
+    extra_visits_per_alert = weeks / intensified_every - weeks / standard_every
+    alerts = alerts_per_100 * per / 100
+    visits = alerts * extra_visits_per_alert
+    return {f"alerts per {per} patients": round(alerts),
+            f"failures found per {per}": round(found_per_100 * per / 100),
+            "extra visits per flagged patient": round(extra_visits_per_alert, 1),
+            f"extra visits per {per} patients": round(visits),
+            f"extra staff hours per {per} patients": round(visits * minutes_per_visit / 60),
+            "extra visits per failure found": round(visits / max(found_per_100 * per / 100, 1), 1)}
+
+
+class RunLog:
+    """Lightweight experiment tracking: every logged run gets the data, split and environment fingerprints,
+    and the whole log is written once (overwritten) as JSON lines and CSV at the end of the notebook."""
+
+    def __init__(self, path: str | Path, **base):
+        self.path, self.base, self.runs = Path(path), base, []
+
+    def log(self, step: str, name: str, **metrics):
+        self.runs.append({"step": step, "run": name, **self.base,
+                          **{k: (float(v) if isinstance(v, (np.floating, np.integer)) else v) for k, v in metrics.items()}})
+
+    def save(self) -> pd.DataFrame:
+        import json
+
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.write_text("\n".join(json.dumps(r, default=str) for r in self.runs) + "\n", encoding="utf-8")
+        table = pd.DataFrame(self.runs)
+        table.to_csv(self.path.with_suffix(".csv"), index=False)
+        return table

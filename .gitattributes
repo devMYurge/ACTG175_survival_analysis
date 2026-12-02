@@ -4,3 +4,6 @@
 
 # Keep data byte-identical across Mac/Windows so the checksum holds
 *.csv -text
+
+# Final submission: keep the executed outputs of the main notebook so every number is visible on GitHub
+ACTG175_survival_analysis.ipynb -filter
