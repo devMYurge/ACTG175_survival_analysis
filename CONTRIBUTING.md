@@ -47,7 +47,7 @@ Fill in names. The rubric weight shows where effort pays off.
 | 7. Cox, 8. Fixed-horizon models, 9. Explainability | 4 (16%) | Miguel | Gonzalo |
 | 10. Discrimination, 11. Calibration | 5 (15%) | Miguel | Gonzalo |
 | 12. Thresholds and DCA, 13. Fairness | 6 (12%) | Miguel | Gonzalo |
-| 14. Final test, 15. Model card, slides | 7 (16%) | Miguel, Gonzalo | Gonzalo, Miguel |
+| 14. Final test, 15. Model card, slides | 7 (16%) | Miguel; Gonzalo, David | Gonzalo, Miguel |
 
 ## Data and split integrity
 
